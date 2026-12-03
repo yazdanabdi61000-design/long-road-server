@@ -2,10 +2,14 @@ name = "long-road-3d-server"
 main = "worker.js"
 compatibility_date = "2025-11-01"
 
+# Keep the already-deployed Durable Object binding name and class name.
 [[durable_objects.bindings]]
 name = "ROOMS"
 class_name = "Room"
 
+# This migration is for a first-time Room class registration only.
+# If your currently deployed wrangler.toml already has a migrations block,
+# preserve its existing tag and class declaration instead of duplicating this.
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["Room"]
+new_classes = ["Room"]
