@@ -1,11 +1,13 @@
 /* LONG ROAD 3D — Cloudflare Worker + Durable Object
- * Version 9: v8 room APIs + shared authoritative mission/cutscene/radio/credits state.
+ * Version 10: v9 + biome per room, creature (fauna) relay, crate sync.
  * Keeps: room list/passwords, 5 players, owner transfer, kick, RTC relay,
  * per-player saves, shared vehicles/items/doors, reconnect tickets.
  * Binding: ROOMS -> Durable Object class Room.
  */
 
-const VERSION = 9;
+const VERSION = 10;
+const BIOMES = ['desert', 'grass', 'mixed'];
+const MAX_CRATES = 2000;
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_PLAYERS = 5;
 const MAX_MESSAGE = 300000;
@@ -132,7 +134,10 @@ function defaultGameState() {
       active: false,
       startedAt: 0,
       duration: 29230
-    }
+    },
+    biome: '',
+    crates: [],
+    time: { t: 0, at: 0 }
   };
 }
 
@@ -191,7 +196,19 @@ function normalizeGameState(g) {
         1000,
         Math.min(120000, Number(cr.duration) || 29230)
       )
-    }
+    },
+
+    biome: BIOMES.includes(g.biome) ? g.biome : '',
+
+    time: isObj(g.time)
+      ? { t: Number(g.time.t) || 0, at: Number(g.time.at) || 0 }
+      : { t: 0, at: 0 },
+
+    crates: Array.isArray(g.crates)
+      ? g.crates
+          .filter(x => typeof x === 'string' && x.length <= 40)
+          .slice(-MAX_CRATES)
+      : []
   };
 }
 
@@ -223,7 +240,7 @@ export default {
         ok: true,
         service: 'long-road-rooms',
         version: VERSION,
-        protocol: 9
+        protocol: 10
       });
     }
 
@@ -257,6 +274,7 @@ export default {
       const passwordEnabled = !!b.passwordEnabled;
       const password = String(b.password || '').slice(0, 24);
       const listed = b.listed !== false;
+      const biome = BIOMES.includes(b.biome) ? b.biome : 'grass';
 
       const roomId = randomHex(6);
       const cid = cleanText(b.cid, 64) || randomHex(8);
@@ -277,7 +295,8 @@ export default {
           name,
           cid,
           roomId,
-          listed
+          listed,
+          biome
         });
 
         if (res.status === 409) continue;
@@ -306,6 +325,7 @@ export default {
           code,
           roomId,
           roomName,
+          biome,
           hasPassword: passwordEnabled,
           wsUrl:
             'wss://' +
@@ -369,6 +389,7 @@ export default {
         code: (viaId && jd.hasPassword) ? '' : code,
         roomId: jd.roomId,
         roomName: jd.roomName,
+        biome: jd.biome || 'grass',
         hasPassword: !!jd.hasPassword,
         wsUrl:
           'wss://' +
@@ -562,6 +583,7 @@ export class Room {
     };
 
     this.game = defaultGameState();
+    this.game.biome = BIOMES.includes(b.biome) ? b.biome : 'grass';
 
     await this.state.storage.put({
       meta: this.meta,
@@ -644,7 +666,8 @@ export class Room {
       roomName: this.meta.roomName,
       roomId: this.meta.roomId,
       hasPassword: this.meta.hasPassword,
-      code: this.meta.code
+      code: this.meta.code,
+      biome: this.game.biome || 'grass'
     });
   }
 
@@ -689,6 +712,14 @@ export class Room {
           : JSON.stringify(value)
       );
     } catch {}
+  }
+
+  gameFor() {
+    const g = this.game;
+    if (!g.time || !g.time.at) return g;
+
+    const t = (g.time.t + (Date.now() - g.time.at) / 600000) % 1;
+    return { ...g, time: { t, at: Date.now() } };
   }
 
   pub(p) {
@@ -782,7 +813,8 @@ export class Room {
       players: [...this.players.values()].map(q => this.pub(q)),
       saved: this.saves[tk.cid] || null,
       code: this.meta.code,
-      game: this.game
+      biome: this.game.biome || 'grass',
+      game: this.gameFor()
     });
 
     const w = this.world;
@@ -1065,19 +1097,22 @@ export class Room {
           'cutscene_start',
           'radio_state',
           'credits_start',
-          'credits_end'
+          'credits_end',
+          'fauna_hit'
         ].includes(action)
       ) {
         return;
       }
 
-      if (
-        Date.now() - (p.lastGameRequestAt || 0) < 150
-      ) {
+      const reqGap = action === 'fauna_hit' ? 40 : 150;
+
+      if (!p.reqAt) p.reqAt = {};
+
+      if (Date.now() - (p.reqAt[action] || 0) < reqGap) {
         return;
       }
 
-      p.lastGameRequestAt = Date.now();
+      p.reqAt[action] = Date.now();
 
       let data;
 
@@ -1098,6 +1133,31 @@ export class Room {
           action,
           data: m.data || {}
         });
+      }
+
+      return;
+    }
+
+    if (t === 'game_event' && m.action === 'crate') {
+      // any player may break a crate; id is validated, stored and relayed
+      const id = isObj(m.data) ? cleanText(m.data.id, 40) : '';
+      if (!id) return;
+
+      const now = Date.now();
+      if (now - (p.crateAt || 0) < 60) return;
+      p.crateAt = now;
+
+      if (!this.game.crates.includes(id)) {
+        this.game.crates.push(id);
+
+        if (this.game.crates.length > MAX_CRATES) {
+          this.game.crates.splice(
+            0,
+            this.game.crates.length - MAX_CRATES
+          );
+        }
+
+        this.emitGame('crate', { id }, p.id);
       }
 
       return;
@@ -1124,11 +1184,13 @@ export class Room {
       const minGap =
         eventAction === 'cutscene_step'
           ? 80
-          : (
-              eventAction === 'radio_state'
-                ? 400
-                : 0
-            );
+          : eventAction === 'radio_state'
+            ? 400
+            : eventAction === 'fauna'
+              ? 120
+              : eventAction === 'time'
+                ? 1000
+                : 0;
 
       if (
         eventNow -
@@ -1177,6 +1239,62 @@ export class Room {
     const d = isObj(m.data) ? m.data : {};
     const now = Date.now();
     const g = this.game;
+
+    if (a === 'biome') {
+      // fixed at room creation; owner may only repeat the same value
+      return;
+    }
+
+    if (a === 'time') {
+      // shared clock: relay, keep latest (a day lasts 600 s)
+      const t = Number(d.t);
+      if (!Number.isFinite(t)) return;
+
+      g.time = { t: ((t % 1) + 1) % 1, at: now };
+
+      this.broadcast({
+        type: 'game_event',
+        action: 'time',
+        data: { t: g.time.t },
+        from: senderId || '',
+        at: now
+      }, senderId);
+
+      return;
+    }
+
+    if (a === 'fauna') {
+      // transient creature snapshot: relay only, never stored
+      if (JSON.stringify(d).length > 24000) return;
+
+      this.broadcast({
+        type: 'game_event',
+        action: 'fauna',
+        data: d,
+        from: senderId || '',
+        at: now
+      }, senderId);
+
+      return;
+    }
+
+    if (a === 'fauna_dmg') {
+      const to = this.players.get(String(d.to || ''));
+      if (!to) return;
+
+      this.send(to.ws, {
+        type: 'game_event',
+        action: 'fauna_dmg',
+        data: {
+          to: to.id,
+          dmg: Math.max(0, Math.min(60, Number(d.dmg) || 0))
+        },
+        from: senderId || '',
+        at: now
+      });
+
+      return;
+    }
 
     if (a === 'mission_update') {
       const mask = Math.max(
