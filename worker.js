@@ -1,11 +1,12 @@
 /* LONG ROAD 3D — Cloudflare Worker + Durable Object
- * Version 10: v9 + biome per room, creature (fauna) relay, crate sync.
+ * Version 12: v11 + real online payment (Zarinpal) for shop items.
+ * Version 11: v10 + admin (ADMIN_KEY secret), bans (timed / permanent / paid), shop codes.
  * Keeps: room list/passwords, 5 players, owner transfer, kick, RTC relay,
  * per-player saves, shared vehicles/items/doors, reconnect tickets.
  * Binding: ROOMS -> Durable Object class Room.
  */
 
-const VERSION = 10;
+const VERSION = 12;
 const BIOMES = ['desert', 'grass', 'mixed'];
 const MAX_CRATES = 2000;
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -19,6 +20,22 @@ const CORS = {
   'Access-Control-Allow-Headers': 'Content-Type',
   'Access-Control-Max-Age': '86400'
 };
+
+function safeEq(a, b) {
+  a = String(a); b = String(b);
+  let d = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) d |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return d === 0;
+}
+const isAdminKey = (env, k) => !!env.ADMIN_KEY && safeEq(k || '', env.ADMIN_KEY);
+
+function banMessage(b) {
+  if (b.mode === 'perm') return 'تو برای همیشه از این بازی بن شده‌ای.';
+  if (b.mode === 'fee') return 'تو بن شده‌ای. برای رفع بن ' + (b.fee | 0) + ' تومان پرداخت کن و به ادمین خبر بده.';
+  const left = Math.max(1, Math.ceil(((b.until || 0) - Date.now()) / 60000));
+  return left >= 120 ? 'تو بن شده‌ای؛ حدود ' + Math.ceil(left / 60) + ' ساعت دیگر باز می‌شود.' : 'تو بن شده‌ای؛ ' + left + ' دقیقه دیگر باز می‌شود.';
+}
 
 const json = (o, status = 200) => new Response(JSON.stringify(o), {
   status, headers: { ...CORS, 'Content-Type': 'application/json; charset=utf-8' }
@@ -218,6 +235,9 @@ const registry = env =>
 const roomStub = (env, code) =>
   env.ROOMS.get(env.ROOMS.idFromName(code));
 
+const SHOP_PRICES = { outfit: 5000 };
+const zarinBase = env => env.ZARINPAL_SANDBOX ? 'https://sandbox.zarinpal.com' : 'https://payment.zarinpal.com';
+
 const post = (stub, path, body) =>
   stub.fetch('https://room' + path, {
     method: 'POST',
@@ -240,7 +260,7 @@ export default {
         ok: true,
         service: 'long-road-rooms',
         version: VERSION,
-        protocol: 10
+        protocol: 11
       });
     }
 
@@ -260,6 +280,36 @@ export default {
       }
 
       return roomStub(env, code).fetch(request);
+    }
+
+    if (url.pathname === '/api/shop/callback') {
+      const auth = cleanText(url.searchParams.get('Authority'), 60);
+      const okStatus = url.searchParams.get('Status') === 'OK';
+      const r0 = await post(registry(env), '/reg/buy_get', { authority: auth });
+      const p0 = await r0.json().catch(() => ({}));
+      let paid = false;
+      if (okStatus && p0 && p0.item && env.ZARINPAL_MERCHANT) {
+        const vr = await fetch(zarinBase(env) + '/pg/v4/payment/verify.json', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ merchant_id: env.ZARINPAL_MERCHANT, amount: p0.toman * 10, authority: auth })
+        }).then(r => r.json()).catch(() => ({}));
+        const code = vr && vr.data && vr.data.code;
+        if (code === 100 || code === 101) {
+          paid = true;
+          await post(registry(env), '/reg/buy_done', { authority: auth });
+        }
+      }
+      if (env.GAME_URL) {
+        const u = new URL(env.GAME_URL);
+        u.searchParams.set('paid', paid ? '1' : '0');
+        return Response.redirect(u.toString(), 302);
+      }
+      return new Response(
+        '<meta charset="utf-8"><meta name="viewport" content="width=device-width"><body style="font:20px sans-serif;text-align:center;direction:rtl;padding:40px">' +
+        (paid ? 'پرداخت انجام شد ✅<br>به بازی برگرد.' : 'پرداخت انجام نشد ❌<br>به بازی برگرد.') + '</body>',
+        { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+      );
     }
 
     if (request.method !== 'POST') {
@@ -401,6 +451,62 @@ export default {
       });
     }
 
+    if (url.pathname === '/api/redeem') {
+      const b = await readBody(request);
+      const r = await post(registry(env), '/reg/redeem', {
+        code: cleanText(b.code, 20).toUpperCase(),
+        cid: cleanText(b.cid, 64)
+      });
+      const d = await r.json().catch(() => ({}));
+      return json(d, r.status);
+    }
+
+    if (url.pathname === '/api/shop/buy') {
+      const b = await readBody(request);
+      const item = cleanText(b.item, 20) || 'outfit';
+      const cid = cleanText(b.cid, 64);
+      const toman = SHOP_PRICES[item];
+      if (!toman || !cid) return fail('کالای نامعتبر.', 400);
+      if (!env.ZARINPAL_MERCHANT) return fail('درگاه پرداخت روی سرور تنظیم نشده است.', 503);
+      const zp = zarinBase(env);
+      const cb = url.origin + '/api/shop/callback';
+      const zr = await fetch(zp + '/pg/v4/payment/request.json', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          merchant_id: env.ZARINPAL_MERCHANT,
+          amount: toman * 10,
+          callback_url: cb,
+          description: 'LONG ROAD 3D - ' + item
+        })
+      }).then(r => r.json()).catch(() => ({}));
+      const auth = zr && zr.data && zr.data.authority;
+      if (!auth) return fail('درگاه پرداخت جواب نداد. کمی بعد دوباره امتحان کن.', 502);
+      await post(registry(env), '/reg/buy_new', { authority: auth, cid, item, toman });
+      return json({ ok: true, url: zp + '/pg/StartPay/' + auth });
+    }
+
+    if (url.pathname === '/api/shop/owned') {
+      const b = await readBody(request);
+      const r = await post(registry(env), '/reg/buy_owned', { cid: cleanText(b.cid, 64) });
+      return json(await r.json().catch(() => ({})), r.status);
+    }
+
+    if (url.pathname === '/api/admin/check') {
+      const b = await readBody(request);
+      return isAdminKey(env, b.key) ? json({ ok: true }) : fail('کلید ادمین اشتباه است یا روی سرور تنظیم نشده.', 403);
+    }
+
+    if (url.pathname === '/api/admin/codes') {
+      const b = await readBody(request);
+      if (!isAdminKey(env, b.key)) return fail('اجازه نداری.', 403);
+      const r = await post(registry(env), '/reg/code_new', {
+        item: cleanText(b.item, 20) || 'outfit',
+        count: Math.max(1, Math.min(20, b.count | 0 || 1))
+      });
+      return json(await r.json().catch(() => ({})), r.status);
+    }
+
     if (url.pathname === '/api/list') {
       const r = await post(registry(env), '/reg/list', {});
       return json(
@@ -421,6 +527,9 @@ export class Room {
     this.saves = {};
     this.world = normalizeWorld({});
     this.rooms = {};
+    this.codes = {};
+    this.bans = {};
+    this.buys = { pending: {}, owned: {} };
     this.game = defaultGameState();
 
     this.players = new Map();
@@ -439,6 +548,9 @@ export class Room {
       if (w) this.world = normalizeWorld(w);
 
       this.rooms = (await state.storage.get('rooms')) || {};
+      this.codes = (await state.storage.get('codes')) || {};
+      this.bans = (await state.storage.get('bans')) || {};
+      this.buys = (await state.storage.get('buys')) || { pending: {}, owned: {} };
       this.game = normalizeGameState(
         await state.storage.get('game')
       );
@@ -479,6 +591,57 @@ export class Room {
 
       await this.state.storage.put('rooms', this.rooms);
       return json({ ok: true });
+    }
+
+    if (url.pathname === '/reg/code_new') {
+      const out = [];
+      for (let i = 0; i < (b.count | 0); i++) {
+        const a = new Uint8Array(8);
+        crypto.getRandomValues(a);
+        const s = [...a].map(x => ALPHABET[x % ALPHABET.length]).join('');
+        const code = s.slice(0, 4) + '-' + s.slice(4);
+        this.codes[code] = { item: cleanText(b.item, 20) || 'outfit', at: now, used: '' };
+        out.push(code);
+      }
+      await this.state.storage.put('codes', this.codes);
+      return json({ ok: true, codes: out });
+    }
+
+    if (url.pathname === '/reg/buy_new') {
+      const pend = this.buys.pending;
+      const keys = Object.keys(pend);
+      if (keys.length > 300) for (const k of keys.slice(0, keys.length - 200)) delete pend[k];
+      pend[String(b.authority)] = { cid: String(b.cid), item: String(b.item), toman: b.toman | 0, at: now };
+      await this.state.storage.put('buys', this.buys);
+      return json({ ok: true });
+    }
+
+    if (url.pathname === '/reg/buy_get') {
+      const p = this.buys.pending[String(b.authority)];
+      return json(p ? { item: p.item, toman: p.toman } : {});
+    }
+
+    if (url.pathname === '/reg/buy_done') {
+      const p = this.buys.pending[String(b.authority)];
+      if (p) {
+        (this.buys.owned[p.cid] = this.buys.owned[p.cid] || {})[p.item] = now;
+        delete this.buys.pending[String(b.authority)];
+        await this.state.storage.put('buys', this.buys);
+      }
+      return json({ ok: true });
+    }
+
+    if (url.pathname === '/reg/buy_owned') {
+      return json({ items: Object.keys(this.buys.owned[String(b.cid)] || {}) });
+    }
+
+    if (url.pathname === '/reg/redeem') {
+      const c = this.codes[String(b.code || '')];
+      if (!c) return json({ error: 'این کد وجود ندارد.' }, 404);
+      if (c.used && c.used !== b.cid) return json({ error: 'این کد قبلاً استفاده شده است.' }, 409);
+      c.used = b.cid || 'x';
+      await this.state.storage.put('codes', this.codes);
+      return json({ ok: true, item: c.item });
     }
 
     if (url.pathname === '/reg/del') {
@@ -629,6 +792,22 @@ export class Room {
       }, 400);
     }
 
+    {
+      const ban = this.bans[cid];
+      if (ban) {
+        if (ban.mode === 'hour' || ban.mode === 'day') {
+          if (ban.until < Date.now()) {
+            delete this.bans[cid];
+            this.persist();
+          } else {
+            return json({ error: banMessage(ban), banned: true }, 403);
+          }
+        } else {
+          return json({ error: banMessage(ban), banned: true }, 403);
+        }
+      }
+    }
+
     const now = Date.now();
 
     for (const [ticket, value] of this.tickets) {
@@ -758,9 +937,16 @@ export class Room {
         world: this.world,
         saves: this.saves,
         meta: this.meta,
-        game: this.game
+        game: this.game,
+        bans: this.bans
       });
     } catch {}
+  }
+
+  banList() {
+    return Object.entries(this.bans).map(([cid, b]) => ({
+      cid, name: b.name, mode: b.mode, until: b.until || 0, fee: b.fee | 0
+    }));
   }
 
   addPlayer(ws, tk) {
@@ -948,6 +1134,61 @@ export class Room {
         }, p.id);
 
         this.report();
+      }
+
+      return;
+    }
+
+    if (t === 'admin_auth') {
+      p.authN = (p.authN || 0) + 1;
+      if (p.authN > 6) return;
+      if (isAdminKey(this.env, String(m.key || ''))) {
+        p.isAdmin = true;
+        this.send(p.ws, { type: 'admin_ok', bans: this.banList() });
+      } else {
+        this.send(p.ws, { type: 'admin_err', message: 'کلید ادمین روی سرور قبول نشد (ADMIN_KEY را در Cloudflare تنظیم کرده‌ای؟).' });
+      }
+      return;
+    }
+
+    if (t.startsWith('admin_')) {
+      if (!p.isAdmin) return;
+
+      if (t === 'admin_bans') {
+        this.send(p.ws, { type: 'admin_bans', bans: this.banList() });
+        return;
+      }
+
+      if (t === 'admin_unban') {
+        delete this.bans[String(m.cid || '')];
+        this.persist();
+        this.send(p.ws, { type: 'admin_bans', bans: this.banList() });
+        return;
+      }
+
+      if (t === 'admin_ban') {
+        const target = this.players.get(String(m.id || ''));
+        if (!target || target.id === p.id) return;
+
+        const mode = ['hour', 'day', 'perm', 'fee'].includes(m.mode) ? m.mode : 'hour';
+        const ban = {
+          name: target.name,
+          mode,
+          until: mode === 'hour' ? Date.now() + 3600000 : mode === 'day' ? Date.now() + 86400000 : 0,
+          fee: mode === 'fee' ? Math.max(0, Math.min(1000000000, Number(m.fee) || 0)) : 0,
+          at: Date.now()
+        };
+
+        this.bans[target.cid] = ban;
+        this.persist();
+        this.send(target.ws, { type: 'banned', message: banMessage(ban) });
+
+        const ws = target.ws;
+        this.dropPlayer(target.id);
+        setTimeout(() => { try { ws.close(4002, 'banned'); } catch {} }, 300);
+
+        this.send(p.ws, { type: 'admin_bans', bans: this.banList() });
+        return;
       }
 
       return;
@@ -1208,7 +1449,7 @@ export class Room {
     }
 
     if (t === 'kick') {
-      if (p.id !== this.ownerId) return;
+      if (p.id !== this.ownerId && !p.isAdmin) return;
 
       const target = this.players.get(
         String(m.id || '')
