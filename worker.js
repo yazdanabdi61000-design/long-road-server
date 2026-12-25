@@ -1,4 +1,5 @@
 /* LONG ROAD 3D — Cloudflare Worker + Durable Object
+ * Version 13: v12 + support tickets and staff roles (support / helper) via codes.
  * Version 12: v11 + real online payment (Zarinpal) for shop items.
  * Version 11: v10 + admin (ADMIN_KEY secret), bans (timed / permanent / paid), shop codes.
  * Keeps: room list/passwords, 5 players, owner transfer, kick, RTC relay,
@@ -6,7 +7,7 @@
  * Binding: ROOMS -> Durable Object class Room.
  */
 
-const VERSION = 12;
+const VERSION = 13;
 const BIOMES = ['desert', 'grass', 'mixed'];
 const MAX_CRATES = 2000;
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -235,6 +236,7 @@ const registry = env =>
 const roomStub = (env, code) =>
   env.ROOMS.get(env.ROOMS.idFromName(code));
 
+const STATIC_CODES = {"PTSH-BC37": "role:support", "EUMD-6J3K": "role:support", "SST8-TTTG": "role:support", "B6XN-CEGN": "role:support", "XD4B-5UAU": "role:support", "VFT5-GQJU": "role:helper", "VAY7-MNGP": "role:helper", "K8Z8-QMN9": "role:helper", "DERY-32NP": "role:helper", "FZDV-8AE2": "role:helper"};
 const SHOP_PRICES = { outfit: 5000 };
 const zarinBase = env => env.ZARINPAL_SANDBOX ? 'https://sandbox.zarinpal.com' : 'https://payment.zarinpal.com';
 
@@ -492,6 +494,26 @@ export default {
       return json(await r.json().catch(() => ({})), r.status);
     }
 
+    if (url.pathname === '/api/role/get') {
+      const b = await readBody(request);
+      const r = await post(registry(env), '/reg/role_get', { cid: cleanText(b.cid, 64) });
+      return json(await r.json().catch(() => ({})), r.status);
+    }
+
+    if (url.pathname.startsWith('/api/support/')) {
+      const b = await readBody(request);
+      const op = url.pathname.slice(13);
+      if (!['send', 'mine', 'list', 'reply'].includes(op)) return fail('Not found', 404);
+      const r = await post(registry(env), '/reg/sup_' + op, {
+        cid: cleanText(b.cid, 64),
+        name: cleanText(b.name, 20),
+        text: String(b.text || '').slice(0, 400),
+        id: cleanText(b.id, 30),
+        admin: isAdminKey(env, String(b.key || ''))
+      });
+      return json(await r.json().catch(() => ({})), r.status);
+    }
+
     if (url.pathname === '/api/admin/check') {
       const b = await readBody(request);
       return isAdminKey(env, b.key) ? json({ ok: true }) : fail('کلید ادمین اشتباه است یا روی سرور تنظیم نشده.', 403);
@@ -530,6 +552,9 @@ export class Room {
     this.codes = {};
     this.bans = {};
     this.buys = { pending: {}, owned: {} };
+    this.roles = {};
+    this.tickets = [];
+    this.rate = {};
     this.game = defaultGameState();
 
     this.players = new Map();
@@ -551,6 +576,8 @@ export class Room {
       this.codes = (await state.storage.get('codes')) || {};
       this.bans = (await state.storage.get('bans')) || {};
       this.buys = (await state.storage.get('buys')) || { pending: {}, owned: {} };
+      this.roles = (await state.storage.get('roles')) || {};
+      this.tickets = (await state.storage.get('tickets')) || [];
       this.game = normalizeGameState(
         await state.storage.get('game')
       );
@@ -635,12 +662,57 @@ export class Room {
       return json({ items: Object.keys(this.buys.owned[String(b.cid)] || {}) });
     }
 
+    if (url.pathname === '/reg/role_get') {
+      return json({ role: this.roles[String(b.cid)] || '' });
+    }
+
+    if (url.pathname.startsWith('/reg/sup_')) {
+      const cid = String(b.cid || '');
+      const staff = !!b.admin || this.roles[cid] === 'support';
+      const op = url.pathname.slice(9);
+      if (op === 'send') {
+        const text = String(b.text || '').trim().slice(0, 400);
+        if (!text || !cid) return json({ error: 'پیام خالی است.' }, 400);
+        if (now - (this.rate[cid] || 0) < 8000) return json({ error: 'کمی صبر کن، بعد پیام بعدی را بفرست.' }, 429);
+        this.rate[cid] = now;
+        this.tickets.push({ id: now.toString(36) + Math.random().toString(36).slice(2, 5), cid, name: String(b.name || 'بازیکن').slice(0, 20), text, at: now, replies: [] });
+        if (this.tickets.length > 300) this.tickets = this.tickets.slice(-250);
+        await this.state.storage.put('tickets', this.tickets);
+        return json({ ok: true });
+      }
+      if (op === 'mine') {
+        return json({ tickets: this.tickets.filter(t => t.cid === cid).slice(-20).map(t => ({ id: t.id, text: t.text, at: t.at, replies: t.replies })) });
+      }
+      if (!staff) return json({ error: 'اجازه نداری.' }, 403);
+      if (op === 'list') {
+        return json({ tickets: this.tickets.slice(-100).reverse().map(t => ({ id: t.id, name: t.name, text: t.text, at: t.at, replies: t.replies })) });
+      }
+      if (op === 'reply') {
+        const t = this.tickets.find(x => x.id === String(b.id));
+        const text = String(b.text || '').trim().slice(0, 400);
+        if (!t || !text) return json({ error: 'پیام پیدا نشد.' }, 404);
+        t.replies.push({ text, by: b.admin ? 'ادمین' : 'پشتیبان', at: now });
+        await this.state.storage.put('tickets', this.tickets);
+        return json({ ok: true });
+      }
+      return json({ error: 'نامعتبر' }, 404);
+    }
+
     if (url.pathname === '/reg/redeem') {
-      const c = this.codes[String(b.code || '')];
+      const key = String(b.code || '');
+      if (!this.codes[key] && STATIC_CODES[key]) this.codes[key] = { item: STATIC_CODES[key], at: now, used: '' };
+      const c = this.codes[key];
       if (!c) return json({ error: 'این کد وجود ندارد.' }, 404);
       if (c.used && c.used !== b.cid) return json({ error: 'این کد قبلاً استفاده شده است.' }, 409);
       c.used = b.cid || 'x';
       await this.state.storage.put('codes', this.codes);
+      if (c.item.startsWith('role:') && b.cid) {
+        this.roles[String(b.cid)] = c.item.slice(5);
+        await this.state.storage.put('roles', this.roles);
+      } else if (b.cid) {
+        (this.buys.owned[String(b.cid)] = this.buys.owned[String(b.cid)] || {})[c.item] = now;
+        await this.state.storage.put('buys', this.buys);
+      }
       return json({ ok: true, item: c.item });
     }
 
