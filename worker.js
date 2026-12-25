@@ -29,7 +29,8 @@ function safeEq(a, b) {
   for (let i = 0; i < n; i++) d |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
   return d === 0;
 }
-const isAdminKey = (env, k) => !!env.ADMIN_KEY && safeEq(k || '', env.ADMIN_KEY);
+const normKey = x => String(x || '').trim().toUpperCase();
+const isAdminKey = (env, k) => !!env.ADMIN_KEY && safeEq(normKey(k), normKey(env.ADMIN_KEY));
 
 function banMessage(b) {
   if (b.mode === 'perm') return 'تو برای همیشه از این بازی بن شده‌ای.';
@@ -509,7 +510,8 @@ export default {
         name: cleanText(b.name, 20),
         text: String(b.text || '').slice(0, 400),
         id: cleanText(b.id, 30),
-        admin: isAdminKey(env, String(b.key || ''))
+        admin: isAdminKey(env, String(b.key || '')),
+        hasKey: !!b.key
       });
       return json(await r.json().catch(() => ({})), r.status);
     }
@@ -683,7 +685,7 @@ export class Room {
       if (op === 'mine') {
         return json({ tickets: this.tickets.filter(t => t.cid === cid).slice(-20).map(t => ({ id: t.id, text: t.text, at: t.at, replies: t.replies })) });
       }
-      if (!staff) return json({ error: 'اجازه نداری.' }, 403);
+      if (!staff) return json({ error: b.hasKey ? 'سرور کلید ادمین را قبول نکرد: متغیر ADMIN_KEY را در Cloudflare درست بگذار (Variables and Secrets) و Deploy کن.' : 'اجازه نداری.' }, 403);
       if (op === 'list') {
         return json({ tickets: this.tickets.slice(-100).reverse().map(t => ({ id: t.id, name: t.name, text: t.text, at: t.at, replies: t.replies })) });
       }
