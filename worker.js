@@ -503,7 +503,7 @@ export default {
     if (url.pathname.startsWith('/api/support/')) {
       const b = await readBody(request);
       const op = url.pathname.slice(13);
-      if (!['send', 'mine', 'list', 'reply'].includes(op)) return fail('Not found', 404);
+      if (!['send', 'mine', 'list', 'reply', 'del'].includes(op)) return fail('Not found', 404);
       const r = await post(registry(env), '/reg/sup_' + op, {
         cid: cleanText(b.cid, 64),
         name: cleanText(b.name, 20),
@@ -686,6 +686,12 @@ export class Room {
       if (!staff) return json({ error: 'اجازه نداری.' }, 403);
       if (op === 'list') {
         return json({ tickets: this.tickets.slice(-100).reverse().map(t => ({ id: t.id, name: t.name, text: t.text, at: t.at, replies: t.replies })) });
+      }
+      if (op === 'del') {
+        const n = this.tickets.length;
+        this.tickets = this.tickets.filter(x => x.id !== String(b.id));
+        if (this.tickets.length !== n) await this.state.storage.put('tickets', this.tickets);
+        return json({ ok: true });
       }
       if (op === 'reply') {
         const t = this.tickets.find(x => x.id === String(b.id));
