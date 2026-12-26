@@ -326,6 +326,50 @@ export default {
       );
     }
 
+    if (url.pathname === '/auth/google/start') {
+      const st = url.searchParams.get('state') || '';
+      if (!env.GOOGLE_CLIENT_ID || !/^[A-Za-z0-9]{16,64}$/.test(st)) return new Response('bad request', { status: 400 });
+      const q = new URLSearchParams({
+        client_id: env.GOOGLE_CLIENT_ID,
+        redirect_uri: url.origin + '/auth/google/callback',
+        response_type: 'code',
+        scope: 'openid email',
+        state: st,
+        prompt: 'select_account'
+      });
+      return Response.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + q.toString(), 302);
+    }
+
+    if (url.pathname === '/auth/google/callback') {
+      const st = url.searchParams.get('state') || '';
+      const code = url.searchParams.get('code') || '';
+      let email = '';
+      if (code && /^[A-Za-z0-9]{16,64}$/.test(st) && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) {
+        const tr = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            code,
+            client_id: env.GOOGLE_CLIENT_ID,
+            client_secret: env.GOOGLE_CLIENT_SECRET,
+            redirect_uri: url.origin + '/auth/google/callback',
+            grant_type: 'authorization_code'
+          }).toString()
+        }).then(r => r.json()).catch(() => ({}));
+        if (tr && tr.id_token) {
+          const gi = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(tr.id_token)).then(r => r.json()).catch(() => ({}));
+          if (gi && gi.aud === env.GOOGLE_CLIENT_ID && String(gi.email_verified) === 'true' && gi.email) email = String(gi.email).toLowerCase();
+        }
+      }
+      if (email) await post(registry(env), '/reg/gstate_set', { state: st, email });
+      const back = env.GAME_URL ? '<p><a href="' + env.GAME_URL.replace(/[<>"]/g, '') + '" style="color:#e0a43a;font-size:20px">بازگشت به بازی</a></p>' : '';
+      return new Response(
+        '<meta charset="utf-8"><meta name="viewport" content="width=device-width"><body style="font:20px sans-serif;text-align:center;direction:rtl;padding:40px;background:#101820;color:#fff">' +
+        (email ? 'ورود با گوگل انجام شد ✅<br>به بازی برگرد؛ خودکار وارد می‌شوی.' : 'ورود با گوگل انجام نشد ❌<br>به بازی برگرد و دوباره امتحان کن.') + back + '</body>',
+        { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+      );
+    }
+
     if (request.method !== 'POST') {
       return fail('Not found', 404);
     }
@@ -514,9 +558,10 @@ export default {
         email: cleanText(b.email, 130).toLowerCase(),
         password: String(b.password || '').slice(0, 100),
         code: cleanText(b.code, 12),
-        token: cleanText(b.token, 80)
+        token: cleanText(b.token, 80),
+        state: cleanText(b.state, 70)
       };
-      if (op === 'config') return json({ googleClientId: env.GOOGLE_CLIENT_ID || '', mail: !!(env.RESEND_API_KEY && env.MAIL_FROM) });
+      if (op === 'config') return json({ googleClientId: env.GOOGLE_CLIENT_ID || '', google: !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET), mail: !!((env.BREVO_API_KEY || env.RESEND_API_KEY) && env.MAIL_FROM) });
       if (op === 'acct_reset') {
         if (!isAdminKey(env, b.key)) return fail('اجازه نداری.', 403);
         payload.admin = true;
@@ -529,18 +574,25 @@ export default {
       }
       if (op === 'forgot') {
         if (!okEmail(payload.email)) return fail('ایمیل درست نیست.');
-        if (!env.RESEND_API_KEY || !env.MAIL_FROM) return fail('ارسال ایمیل روی سرور تنظیم نشده است. از ادمین بخواه رمزت را عوض کند.', 503);
+        if (!(env.BREVO_API_KEY || env.RESEND_API_KEY) || !env.MAIL_FROM) return fail('ارسال ایمیل روی سرور تنظیم نشده است. از ادمین بخواه رمزت را عوض کند.', 503);
         const r0 = await post(registry(env), '/reg/acct_forgot', payload);
         const d0 = await r0.json().catch(() => ({}));
         if (d0.code) {
-          await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: { Authorization: 'Bearer ' + env.RESEND_API_KEY, 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              from: env.MAIL_FROM, to: [payload.email], subject: 'کد بازیابی رمز - LONG ROAD 3D',
-              html: '<div dir="rtl" style="font:16px sans-serif">کد بازیابی رمز تو: <b style="font-size:24px;letter-spacing:3px">' + d0.code + '</b><br>این کد ۱۵ دقیقه اعتبار دارد. اگر خودت درخواست نکردی نادیده بگیر.</div>'
-            })
-          }).catch(() => null);
+          const subject = 'کد بازیابی رمز - LONG ROAD 3D';
+          const html = '<div dir="rtl" style="font:16px sans-serif">کد بازیابی رمز تو: <b style="font-size:24px;letter-spacing:3px">' + d0.code + '</b><br>این کد ۱۵ دقیقه اعتبار دارد. اگر خودت درخواست نکردی نادیده بگیر.</div>';
+          if (env.BREVO_API_KEY) {
+            await fetch('https://api.brevo.com/v3/smtp/email', {
+              method: 'POST',
+              headers: { 'api-key': env.BREVO_API_KEY, 'Content-Type': 'application/json', accept: 'application/json' },
+              body: JSON.stringify({ sender: { email: env.MAIL_FROM, name: 'LONG ROAD 3D' }, to: [{ email: payload.email }], subject, htmlContent: html })
+            }).catch(() => null);
+          } else {
+            await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: { Authorization: 'Bearer ' + env.RESEND_API_KEY, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ from: env.MAIL_FROM, to: [payload.email], subject, html })
+            }).catch(() => null);
+          }
         }
         return json({ ok: true });
       }
@@ -620,6 +672,7 @@ export class Room {
     this.accts = {};
     this.sess = {};
     this.resets = {};
+    this.gstates = {};
     this.tries = {};
     this.tickets = [];
     this.rate = {};
@@ -649,6 +702,7 @@ export class Room {
       this.accts = (await state.storage.get('accts')) || {};
       this.sess = (await state.storage.get('sess')) || {};
       this.resets = (await state.storage.get('resets')) || {};
+      this.gstates = (await state.storage.get('gstates')) || {};
       this.game = normalizeGameState(
         await state.storage.get('game')
       );
@@ -733,9 +787,16 @@ export class Room {
       return json({ items: Object.keys(this.buys.owned[String(b.cid)] || {}) });
     }
 
+    if (url.pathname === '/reg/gstate_set') {
+      for (const k of Object.keys(this.gstates)) if (this.gstates[k].exp < now) delete this.gstates[k];
+      this.gstates[String(b.state)] = { email: String(b.email), exp: now + 300000 };
+      await this.state.storage.put('gstates', this.gstates);
+      return json({ ok: true });
+    }
+
     if (url.pathname.startsWith('/reg/acct_')) {
       const op = url.pathname.slice(10);
-      const email = String(b.email || '');
+      let email = String(b.email || '');
       const cid = String(b.cid || '');
       const save = () => this.state.storage.put('accts', this.accts);
       const session = async (em) => {
@@ -760,7 +821,14 @@ export class Room {
       };
       const ok = async (a) => json({ ok: true, email, cid: a.cid, token: await session(email) });
 
-      if (op === 'google') {
+      if (op === 'gpoll') {
+        const g = this.gstates[String(b.state || '')];
+        if (!g || g.exp < now) return json({ pending: true }, 202);
+        delete this.gstates[String(b.state)];
+        await this.state.storage.put('gstates', this.gstates);
+        email = g.email;
+      }
+      if (op === 'google' || op === 'gpoll') {
         if (!okEmail(email)) return json({ error: 'ایمیل نامعتبر.' }, 400);
         let a = this.accts[email];
         if (!a) { a = this.accts[email] = { cid: cid || ('p' + rndHex(6)), created: now, google: true }; }
