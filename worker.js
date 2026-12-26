@@ -674,7 +674,7 @@ export class Room {
     this.resets = {};
     this.gstates = {};
     this.tries = {};
-    this.tickets = [];
+    this.supTickets = [];
     this.rate = {};
     this.game = defaultGameState();
 
@@ -698,7 +698,7 @@ export class Room {
       this.bans = (await state.storage.get('bans')) || {};
       this.buys = (await state.storage.get('buys')) || { pending: {}, owned: {} };
       this.roles = (await state.storage.get('roles')) || {};
-      this.tickets = (await state.storage.get('tickets')) || [];
+      this.supTickets = (await state.storage.get('sup_tickets')) || [];
       this.accts = (await state.storage.get('accts')) || {};
       this.sess = (await state.storage.get('sess')) || {};
       this.resets = (await state.storage.get('resets')) || {};
@@ -911,30 +911,30 @@ export class Room {
         if (!text || !cid) return json({ error: 'پیام خالی است.' }, 400);
         if (now - (this.rate[cid] || 0) < 8000) return json({ error: 'کمی صبر کن، بعد پیام بعدی را بفرست.' }, 429);
         this.rate[cid] = now;
-        this.tickets.push({ id: now.toString(36) + Math.random().toString(36).slice(2, 5), cid, name: String(b.name || 'بازیکن').slice(0, 20), text, at: now, replies: [] });
-        if (this.tickets.length > 300) this.tickets = this.tickets.slice(-250);
-        await this.state.storage.put('tickets', this.tickets);
+        this.supTickets.push({ id: now.toString(36) + Math.random().toString(36).slice(2, 5), cid, name: String(b.name || 'بازیکن').slice(0, 20), text, at: now, replies: [] });
+        if (this.supTickets.length > 300) this.supTickets = this.supTickets.slice(-250);
+        await this.state.storage.put('sup_tickets', this.supTickets);
         return json({ ok: true });
       }
       if (op === 'mine') {
-        return json({ tickets: this.tickets.filter(t => t.cid === cid).slice(-20).map(t => ({ id: t.id, text: t.text, at: t.at, replies: t.replies })) });
+        return json({ tickets: this.supTickets.filter(t => t.cid === cid).slice(-20).map(t => ({ id: t.id, text: t.text, at: t.at, replies: t.replies })) });
       }
       if (!staff) return json({ error: b.hasKey ? 'سرور کلید ادمین را قبول نکرد: متغیر ADMIN_KEY را در Cloudflare درست بگذار (Variables and Secrets) و Deploy کن.' : 'اجازه نداری.' }, 403);
       if (op === 'list') {
-        return json({ tickets: this.tickets.slice(-100).reverse().map(t => ({ id: t.id, name: t.name, text: t.text, at: t.at, replies: t.replies })) });
+        return json({ tickets: this.supTickets.slice(-100).reverse().map(t => ({ id: t.id, name: t.name, text: t.text, at: t.at, replies: t.replies })) });
       }
       if (op === 'del') {
-        const n = this.tickets.length;
-        this.tickets = this.tickets.filter(x => x.id !== String(b.id));
-        if (this.tickets.length !== n) await this.state.storage.put('tickets', this.tickets);
+        const n = this.supTickets.length;
+        this.supTickets = this.supTickets.filter(x => x.id !== String(b.id));
+        if (this.supTickets.length !== n) await this.state.storage.put('sup_tickets', this.supTickets);
         return json({ ok: true });
       }
       if (op === 'reply') {
-        const t = this.tickets.find(x => x.id === String(b.id));
+        const t = this.supTickets.find(x => x.id === String(b.id));
         const text = String(b.text || '').trim().slice(0, 400);
         if (!t || !text) return json({ error: 'پیام پیدا نشد.' }, 404);
         t.replies.push({ text, by: b.admin ? 'ادمین' : 'پشتیبان', at: now });
-        await this.state.storage.put('tickets', this.tickets);
+        await this.state.storage.put('sup_tickets', this.supTickets);
         return json({ ok: true });
       }
       return json({ error: 'نامعتبر' }, 404);
