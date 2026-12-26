@@ -1,4 +1,5 @@
 /* LONG ROAD 3D — Cloudflare Worker + Durable Object
+ * Version 14: v13 + accounts (email/password, Google sign-in, emailed reset code). Entitlements follow the account's cid.
  * Version 13: v12 + support tickets and staff roles (support / helper) via codes.
  * Version 12: v11 + real online payment (Zarinpal) for shop items.
  * Version 11: v10 + admin (ADMIN_KEY secret), bans (timed / permanent / paid), shop codes.
@@ -7,7 +8,7 @@
  * Binding: ROOMS -> Durable Object class Room.
  */
 
-const VERSION = 13;
+const VERSION = 14;
 const BIOMES = ['desert', 'grass', 'mixed'];
 const MAX_CRATES = 2000;
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -238,6 +239,16 @@ const roomStub = (env, code) =>
   env.ROOMS.get(env.ROOMS.idFromName(code));
 
 const STATIC_CODES = {"PTSH-BC37": "role:support", "EUMD-6J3K": "role:support", "SST8-TTTG": "role:support", "B6XN-CEGN": "role:support", "XD4B-5UAU": "role:support", "VFT5-GQJU": "role:helper", "VAY7-MNGP": "role:helper", "K8Z8-QMN9": "role:helper", "DERY-32NP": "role:helper", "FZDV-8AE2": "role:helper"};
+const enc = new TextEncoder();
+const hex = buf => [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2, '0')).join('');
+const rndHex = n => { const a = new Uint8Array(n); crypto.getRandomValues(a); return hex(a); };
+async function pbkdf(pw, saltHex) {
+  const salt = new Uint8Array(saltHex.match(/../g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveBits']);
+  return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 100000 }, key, 256));
+}
+async function sha(txt) { return hex(await crypto.subtle.digest('SHA-256', enc.encode(txt))); }
+const okEmail = e => /^[^\s@<>]{1,64}@[^\s@<>]{1,200}\.[^\s@<>]{2,20}$/.test(e) && e.length <= 120;
 const SHOP_PRICES = { outfit: 5000 };
 const zarinBase = env => env.ZARINPAL_SANDBOX ? 'https://sandbox.zarinpal.com' : 'https://payment.zarinpal.com';
 
@@ -495,6 +506,48 @@ export default {
       return json(await r.json().catch(() => ({})), r.status);
     }
 
+    if (url.pathname.startsWith('/api/acct/') || url.pathname === '/api/admin/acct_reset') {
+      const b = await readBody(request);
+      const op = url.pathname.split('/').pop();
+      const payload = {
+        cid: cleanText(b.cid, 64),
+        email: cleanText(b.email, 130).toLowerCase(),
+        password: String(b.password || '').slice(0, 100),
+        code: cleanText(b.code, 12),
+        token: cleanText(b.token, 80)
+      };
+      if (op === 'config') return json({ googleClientId: env.GOOGLE_CLIENT_ID || '', mail: !!(env.RESEND_API_KEY && env.MAIL_FROM) });
+      if (op === 'acct_reset') {
+        if (!isAdminKey(env, b.key)) return fail('اجازه نداری.', 403);
+        payload.admin = true;
+      }
+      if (op === 'google') {
+        if (!env.GOOGLE_CLIENT_ID) return fail('ورود با گوگل روی سرور تنظیم نشده است.', 503);
+        const gi = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(String(b.idToken || ''))).then(r => r.json()).catch(() => ({}));
+        if (!gi || gi.aud !== env.GOOGLE_CLIENT_ID || String(gi.email_verified) !== 'true' || !gi.email) return fail('ورود با گوگل تأیید نشد.', 401);
+        payload.email = String(gi.email).toLowerCase();
+      }
+      if (op === 'forgot') {
+        if (!okEmail(payload.email)) return fail('ایمیل درست نیست.');
+        if (!env.RESEND_API_KEY || !env.MAIL_FROM) return fail('ارسال ایمیل روی سرور تنظیم نشده است. از ادمین بخواه رمزت را عوض کند.', 503);
+        const r0 = await post(registry(env), '/reg/acct_forgot', payload);
+        const d0 = await r0.json().catch(() => ({}));
+        if (d0.code) {
+          await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + env.RESEND_API_KEY, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              from: env.MAIL_FROM, to: [payload.email], subject: 'کد بازیابی رمز - LONG ROAD 3D',
+              html: '<div dir="rtl" style="font:16px sans-serif">کد بازیابی رمز تو: <b style="font-size:24px;letter-spacing:3px">' + d0.code + '</b><br>این کد ۱۵ دقیقه اعتبار دارد. اگر خودت درخواست نکردی نادیده بگیر.</div>'
+            })
+          }).catch(() => null);
+        }
+        return json({ ok: true });
+      }
+      const r = await post(registry(env), '/reg/acct_' + op, payload);
+      return json(await r.json().catch(() => ({})), r.status);
+    }
+
     if (url.pathname === '/api/role/get') {
       const b = await readBody(request);
       const r = await post(registry(env), '/reg/role_get', { cid: cleanText(b.cid, 64) });
@@ -564,6 +617,10 @@ export class Room {
     this.bans = {};
     this.buys = { pending: {}, owned: {} };
     this.roles = {};
+    this.accts = {};
+    this.sess = {};
+    this.resets = {};
+    this.tries = {};
     this.tickets = [];
     this.rate = {};
     this.game = defaultGameState();
@@ -589,6 +646,9 @@ export class Room {
       this.buys = (await state.storage.get('buys')) || { pending: {}, owned: {} };
       this.roles = (await state.storage.get('roles')) || {};
       this.tickets = (await state.storage.get('tickets')) || [];
+      this.accts = (await state.storage.get('accts')) || {};
+      this.sess = (await state.storage.get('sess')) || {};
+      this.resets = (await state.storage.get('resets')) || {};
       this.game = normalizeGameState(
         await state.storage.get('game')
       );
@@ -671,6 +731,102 @@ export class Room {
 
     if (url.pathname === '/reg/buy_owned') {
       return json({ items: Object.keys(this.buys.owned[String(b.cid)] || {}) });
+    }
+
+    if (url.pathname.startsWith('/reg/acct_')) {
+      const op = url.pathname.slice(10);
+      const email = String(b.email || '');
+      const cid = String(b.cid || '');
+      const save = () => this.state.storage.put('accts', this.accts);
+      const session = async (em) => {
+        const tok = rndHex(24);
+        this.sess[await sha(tok)] = em;
+        const ks = Object.keys(this.sess);
+        if (ks.length > 2000) for (const k of ks.slice(0, 500)) delete this.sess[k];
+        await this.state.storage.put('sess', this.sess);
+        return tok;
+      };
+      const merge = async (from, to) => {
+        if (!from || !to || from === to) return;
+        const o = this.buys.owned[from];
+        if (o) { this.buys.owned[to] = { ...(this.buys.owned[to] || {}), ...o }; await this.state.storage.put('buys', this.buys); }
+        if (this.roles[from] && !this.roles[to]) { this.roles[to] = this.roles[from]; await this.state.storage.put('roles', this.roles); }
+      };
+      const lim = (k) => {
+        const t = this.tries[k] = (this.tries[k] || []).filter(x => now - x < 600000);
+        if (t.length >= 8) return true;
+        t.push(now);
+        return false;
+      };
+      const ok = async (a) => json({ ok: true, email, cid: a.cid, token: await session(email) });
+
+      if (op === 'google') {
+        if (!okEmail(email)) return json({ error: 'ایمیل نامعتبر.' }, 400);
+        let a = this.accts[email];
+        if (!a) { a = this.accts[email] = { cid: cid || ('p' + rndHex(6)), created: now, google: true }; }
+        await merge(cid, a.cid);
+        await save();
+        return ok(a);
+      }
+      if (op === 'register') {
+        if (!okEmail(email)) return json({ error: 'ایمیل درست نیست.' }, 400);
+        if (b.password.length < 6) return json({ error: 'رمز باید حداقل ۶ حرف باشد.' }, 400);
+        if (this.accts[email] && this.accts[email].hash) return json({ error: 'این ایمیل قبلاً ثبت شده است. وارد شو.' }, 409);
+        const salt = rndHex(16);
+        const hash = await pbkdf(b.password, salt);
+        const a = this.accts[email] || { cid: cid || ('p' + rndHex(6)), created: now };
+        a.salt = salt; a.hash = hash;
+        this.accts[email] = a;
+        await merge(cid, a.cid);
+        await save();
+        return ok(a);
+      }
+      if (op === 'login') {
+        if (lim('l:' + email)) return json({ error: 'تلاش‌های زیاد. ۱۰ دقیقه بعد دوباره امتحان کن.' }, 429);
+        const a = this.accts[email];
+        if (!a || !a.hash || (await pbkdf(b.password, a.salt)) !== a.hash) {
+          return json({ error: a && !a.hash ? 'این حساب با گوگل ساخته شده؛ با دکمه‌ی گوگل وارد شو.' : 'ایمیل یا رمز اشتباه است.' }, 401);
+        }
+        await merge(cid, a.cid);
+        return ok(a);
+      }
+      if (op === 'forgot') {
+        if (lim('f:' + email)) return json({ ok: true });
+        if (!this.accts[email]) return json({ ok: true });
+        const a = new Uint8Array(1); crypto.getRandomValues(a);
+        const code = String(100000 + (parseInt(rndHex(4), 16) % 900000));
+        this.resets[email] = { h: await sha(code + email), exp: now + 900000, n: 0 };
+        await this.state.storage.put('resets', this.resets);
+        return json({ ok: true, code });
+      }
+      if (op === 'reset') {
+        const r = this.resets[email];
+        if (!r || r.exp < now || r.n >= 5) return json({ error: 'کد منقضی شده یا نامعتبر است. دوباره درخواست بده.' }, 400);
+        r.n++;
+        if ((await sha(String(b.code || '') + email)) !== r.h) { await this.state.storage.put('resets', this.resets); return json({ error: 'کد اشتباه است.' }, 400); }
+        if (b.password.length < 6) return json({ error: 'رمز باید حداقل ۶ حرف باشد.' }, 400);
+        const a = this.accts[email];
+        if (!a) return json({ error: 'حساب پیدا نشد.' }, 404);
+        a.salt = rndHex(16); a.hash = await pbkdf(b.password, a.salt);
+        delete this.resets[email];
+        await save();
+        await this.state.storage.put('resets', this.resets);
+        await merge(cid, a.cid);
+        return ok(a);
+      }
+      if (op === 'acct_reset') {
+        const a = this.accts[email];
+        if (!a) return json({ error: 'حسابی با این ایمیل نیست.' }, 404);
+        if (b.password.length < 6) return json({ error: 'رمز حداقل ۶ حرف.' }, 400);
+        a.salt = rndHex(16); a.hash = await pbkdf(b.password, a.salt);
+        await save();
+        return json({ ok: true });
+      }
+      if (op === 'me') {
+        const em = this.sess[await sha(String(b.token || ''))];
+        return json(em ? { email: em, cid: (this.accts[em] || {}).cid || '' } : {}, em ? 200 : 401);
+      }
+      return json({ error: 'Not found' }, 404);
     }
 
     if (url.pathname === '/reg/role_get') {
