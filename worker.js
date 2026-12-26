@@ -525,9 +525,18 @@ export default {
       const b = await readBody(request);
       if (!isAdminKey(env, b.key)) return fail('اجازه نداری.', 403);
       const r = await post(registry(env), '/reg/code_new', {
-        item: cleanText(b.item, 20) || 'outfit',
-        count: Math.max(1, Math.min(20, b.count | 0 || 1))
+        item: cleanText(b.item, 90) || 'outfit',
+        count: Math.max(1, Math.min(20, b.count | 0 || 1)),
+        uses: Math.max(0, Math.min(100000, b.uses | 0)),
+        dur: ['hour', 'day'].includes(b.dur) ? b.dur : 'perm'
       });
+      return json(await r.json().catch(() => ({})), r.status);
+    }
+
+    if (url.pathname === '/api/admin/codes_list' || url.pathname === '/api/admin/code_del') {
+      const b = await readBody(request);
+      if (!isAdminKey(env, b.key)) return fail('اجازه نداری.', 403);
+      const r = await post(registry(env), url.pathname === '/api/admin/codes_list' ? '/reg/code_list' : '/reg/code_del', { code: cleanText(b.code, 20) });
       return json(await r.json().catch(() => ({})), r.status);
     }
 
@@ -629,7 +638,7 @@ export class Room {
         crypto.getRandomValues(a);
         const s = [...a].map(x => ALPHABET[x % ALPHABET.length]).join('');
         const code = s.slice(0, 4) + '-' + s.slice(4);
-        this.codes[code] = { item: cleanText(b.item, 20) || 'outfit', at: now, used: '' };
+        this.codes[code] = { item: cleanText(b.item, 90) || 'outfit', at: now, uses: Math.max(0, Math.min(100000, b.uses | 0)), dur: ['hour', 'day'].includes(b.dur) ? b.dur : 'perm', usedBy: [] };
         out.push(code);
       }
       await this.state.storage.put('codes', this.codes);
@@ -665,12 +674,13 @@ export class Room {
     }
 
     if (url.pathname === '/reg/role_get') {
-      return json({ role: this.roles[String(b.cid)] || '' });
+      return json({ role: this.roleOf(String(b.cid)) });
     }
 
     if (url.pathname.startsWith('/reg/sup_')) {
       const cid = String(b.cid || '');
-      const staff = !!b.admin || this.roles[cid] === 'support';
+      const rl = this.roleOf(cid);
+      const staff = !!b.admin || rl === 'support' || (rl.startsWith('perm:') && rl.split(':')[1].split(',').includes('reply'));
       const op = url.pathname.slice(9);
       if (op === 'send') {
         const text = String(b.text || '').trim().slice(0, 400);
@@ -711,17 +721,36 @@ export class Room {
       if (!this.codes[key] && STATIC_CODES[key]) this.codes[key] = { item: STATIC_CODES[key], at: now, used: '' };
       const c = this.codes[key];
       if (!c) return json({ error: 'این کد وجود ندارد.' }, 404);
-      if (c.used && c.used !== b.cid) return json({ error: 'این کد قبلاً استفاده شده است.' }, 409);
-      c.used = b.cid || 'x';
+      if (!Array.isArray(c.usedBy)) { c.usedBy = c.used ? [c.used] : []; if (c.uses == null) c.uses = 1; }
+      const cidS = String(b.cid || 'x');
+      const again = c.usedBy.includes(cidS);
+      if (!again && c.uses > 0 && c.usedBy.length >= c.uses) return json({ error: 'ظرفیت استفاده‌ی این کد تمام شده است.' }, 409);
+      if (!again) c.usedBy.push(cidS);
+      const until = c.dur === 'hour' ? now + 3600000 : c.dur === 'day' ? now + 86400000 : 0;
       await this.state.storage.put('codes', this.codes);
       if (c.item.startsWith('role:') && b.cid) {
-        this.roles[String(b.cid)] = c.item.slice(5);
+        if (!again || !this.roles[String(b.cid)]) this.roles[String(b.cid)] = { r: c.item.slice(5), until };
         await this.state.storage.put('roles', this.roles);
       } else if (b.cid) {
         (this.buys.owned[String(b.cid)] = this.buys.owned[String(b.cid)] || {})[c.item] = now;
         await this.state.storage.put('buys', this.buys);
       }
-      return json({ ok: true, item: c.item });
+      return json({ ok: true, item: c.item, until });
+    }
+
+    if (url.pathname === '/reg/code_list') {
+      return json({ codes: Object.entries(this.codes).filter(([k]) => !STATIC_CODES[k] || this.codes[k].usedBy).map(([k, c]) => ({ code: k, item: c.item, uses: c.uses == null ? 1 : c.uses, used: Array.isArray(c.usedBy) ? c.usedBy.length : (c.used ? 1 : 0), dur: c.dur || 'perm', at: c.at })).sort((a, b) => b.at - a.at).slice(0, 200) });
+    }
+
+    if (url.pathname === '/reg/code_del') {
+      const k = String(b.code || '');
+      const c = this.codes[k];
+      if (!c) return json({ ok: true });
+      for (const cid of (Array.isArray(c.usedBy) ? c.usedBy : (c.used ? [c.used] : []))) delete this.roles[cid];
+      delete this.codes[k];
+      await this.state.storage.put('codes', this.codes);
+      await this.state.storage.put('roles', this.roles);
+      return json({ ok: true });
     }
 
     if (url.pathname === '/reg/del') {
@@ -1021,6 +1050,14 @@ export class Room {
         bans: this.bans
       });
     } catch {}
+  }
+
+  roleOf(cid) {
+    const v = this.roles[cid];
+    if (!v) return '';
+    if (typeof v === 'string') return v;
+    if (v.until && v.until < Date.now()) { delete this.roles[cid]; this.state.storage.put('roles', this.roles); return ''; }
+    return v.r || '';
   }
 
   banList() {
