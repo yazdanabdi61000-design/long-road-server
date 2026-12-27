@@ -326,6 +326,17 @@ export default {
       );
     }
 
+    if (request.method === 'GET' && ['/home', '/privacy', '/terms'].includes(url.pathname)) {
+      const contact = env.CONTACT_EMAIL ? ' ' + String(env.CONTACT_EMAIL).replace(/[<>"&]/g, '') : '';
+      const pages = {
+        '/home': ['LONG ROAD 3D', '<p>LONG ROAD 3D is a mobile 3D open-world driving and survival game. You can play alone or with friends online.</p><p>An optional account (email and password, or Google sign-in) keeps your purchases and progress available on every device.</p><p><a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></p>'],
+        '/privacy': ['Privacy Policy', '<p>LONG ROAD 3D ("the game") collects only what it needs to run accounts and online play.</p><h3>What we collect</h3><ul><li>Your email address, when you create an account or sign in with Google. Google sign-in gives us only your email address.</li><li>A salted, hashed version of your password (we never store the password itself).</li><li>A random device ID, your purchases and access level, your support messages, and the player name you choose for online rooms.</li></ul><h3>How we use it</h3><ul><li>To sign you in and restore your purchases on any device.</li><li>To send you a one-time password-reset code when you ask for it.</li><li>To answer your support messages and keep online rooms safe.</li></ul><h3>Sharing</h3><p>We do not sell your data or share it with advertisers. Data is stored on Cloudflare and, for reset emails, passed to our email provider only to deliver your message.</p><h3>Your choices</h3><p>You can ask us to delete your account and data at any time through the in-game Support screen.' + contact + '</p>'],
+        '/terms': ['Terms of Service', '<p>By using LONG ROAD 3D you agree to play fairly and not to cheat, harass other players, or abuse the service.</p><ul><li>We may ban players who break these rules.</li><li>Paid items unlock cosmetic features and are tied to your account or device. They are not refundable once delivered, except where the law requires.</li><li>The game is provided "as is", without warranty. Features and servers may change or stop at any time.</li></ul><p>Questions: use the in-game Support screen.' + contact + '</p>']
+      };
+      const [title, body] = pages[url.pathname];
+      return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>' + title + ' - LONG ROAD 3D</title><body style="font:16px/1.7 system-ui,sans-serif;max-width:720px;margin:24px auto;padding:0 16px"><h1>' + title + '</h1>' + body + '</body>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    }
+
     if (url.pathname === '/auth/google/start') {
       const st = url.searchParams.get('state') || '';
       if (!env.GOOGLE_CLIENT_ID || !/^[A-Za-z0-9]{16,64}$/.test(st)) return new Response('bad request', { status: 400 });
