@@ -238,7 +238,7 @@ const registry = env =>
 const roomStub = (env, code) =>
   env.ROOMS.get(env.ROOMS.idFromName(code));
 
-const STATIC_CODES = {"PTSH-BC37": "role:support", "EUMD-6J3K": "role:support", "SST8-TTTG": "role:support", "B6XN-CEGN": "role:support", "XD4B-5UAU": "role:support", "VFT5-GQJU": "role:helper", "VAY7-MNGP": "role:helper", "K8Z8-QMN9": "role:helper", "DERY-32NP": "role:helper", "FZDV-8AE2": "role:helper"};
+const STATIC_CODES = {};
 const enc = new TextEncoder();
 const hex = buf => [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2, '0')).join('');
 const rndHex = n => { const a = new Uint8Array(n); crypto.getRandomValues(a); return hex(a); };
