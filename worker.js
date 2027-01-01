@@ -157,6 +157,7 @@ function defaultGameState() {
     },
     biome: '',
     crates: [],
+    adm: [],
     time: { t: 0, at: 0 }
   };
 }
@@ -228,6 +229,10 @@ function normalizeGameState(g) {
       ? g.crates
           .filter(x => typeof x === 'string' && x.length <= 40)
           .slice(-MAX_CRATES)
+      : [],
+
+    adm: Array.isArray(g.adm)
+      ? g.adm.filter(isObj).slice(-40)
       : []
   };
 }
@@ -1728,6 +1733,38 @@ export class Room {
         });
       }
 
+      return;
+    }
+
+    if (t === 'game_event' && m.action === 'adm_spawn') {
+      // vehicles/items spawned with the admin panel: relayed to everyone and kept for late joiners
+      const d = isObj(m.data) ? m.data : {};
+      const kind = d.k === 'veh' ? 'veh' : d.k === 'item' ? 'item' : '';
+      const type = cleanText(d.t, 24);
+      const x = Number(d.x);
+      const z = Number(d.z);
+      if (!kind || !type || !Number.isFinite(x) || !Number.isFinite(z)) return;
+      if (Math.abs(x) > 1e6 || Math.abs(z) > 1e6) return;
+      if (kind === 'veh' && type !== 'moto' && type !== 'truck') return;
+
+      const nowA = Date.now();
+      if (nowA - (p.admAt || 0) < 300) return;
+      p.admAt = nowA;
+
+      const rec = { k: kind, t: type, x, z, id: cleanText(d.id, 60) };
+      if (kind === 'veh') {
+        rec.key = cleanText(d.key, 60);
+        if (rec.key.indexOf('adm:') !== 0) return;
+        rec.psi = Number(d.psi) || 0;
+        let st = isObj(d.st) ? d.st : {};
+        try { if (JSON.stringify(st).length > 900) st = {}; } catch { st = {}; }
+        rec.st = st;
+      }
+
+      if (!Array.isArray(this.game.adm)) this.game.adm = [];
+      this.game.adm.push(rec);
+      if (this.game.adm.length > 40) this.game.adm.splice(0, this.game.adm.length - 40);
+      this.emitGame('adm_spawn', rec, p.id);
       return;
     }
 
